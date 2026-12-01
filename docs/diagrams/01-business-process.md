@@ -33,7 +33,7 @@ Sources: `src/tracking_api/app.py` (`create_app`, `add_tracking`, `update_tracki
 
 ข้อเท็จจริงจากโค้ด:
 
-- POST ใช้ item กลางที่มีอยู่แล้ว (ชื่อ + category แบบไม่สนตัวพิมพ์) ไม่เช่นนั้นสร้าง item ใหม่ แล้วเพิ่มแถวของผู้ใช้; `UniqueViolation` กลายเป็น 409
+- POST ใช้ transaction lock ของ PostgreSQL ตามชื่อแบบไม่สนตัวพิมพ์และ category ก่อนหา item กลาง จากนั้นใช้รายการเดิมหรือสร้างเมื่อยังไม่มี คนละผู้ใช้เพิ่มพร้อมกันได้ item กลางเดียวกัน ผู้ใช้ที่ติดตามแล้วได้ 409
 - `GATEWAY_ASSERTION_MODE` ค่าเริ่มต้น `off`; ค่าที่ production ใช้อยู่ตอนนี้ (report หรือ enforce) [ต้องยืนยัน] เพราะค่าอยู่ใน Railway variables
 - deploy ส่งแค่โค้ด ไม่ migrate: เมื่อ PR มี migration ใหม่ ต้องรัน `tracking-db migrate` ก่อน merge (README, AGENTS.md); PR ที่เปลี่ยนเฉพาะโค้ดหรือเอกสารไม่ต้อง
 - migration `0001_init.sql` เป็นไฟล์เดียวที่มี; การ import จากตารางเดิมของเว็บทำผ่าน `tracking-db import` (`src/tracking_api/importer.py`)

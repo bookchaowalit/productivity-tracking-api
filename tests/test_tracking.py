@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import psycopg
 import pytest
 from conftest import USER_A, USER_B
@@ -38,6 +41,45 @@ def test_ac01_existing_item_is_shared(as_user, migrated):
     assert listing[0]["userTrackings"][0]["status"] == "PLAN_TO_WATCH"
     assert _activity(migrated, USER_A) == ["created_item"]
     assert _activity(migrated, USER_B) == ["added_to_list"]
+
+
+@pytest.mark.parametrize("second_title", ["Frieren", "frieren"])
+def test_ac01_concurrent_first_adds_share_one_item(as_user, migrated, second_title):
+    with psycopg.connect(migrated, autocommit=True) as gate:
+        # Pause the first INSERT until both requests are in flight. The old code reaches
+        # both INSERTs, while serialized writers wait before the second lookup.
+        gate.execute(
+            "CREATE FUNCTION tracking.test_item_insert() RETURNS trigger LANGUAGE plpgsql AS $$ "
+            "BEGIN PERFORM pg_advisory_xact_lock(42, 42); RETURN NEW; END $$"
+        )
+        gate.execute(
+            "CREATE TRIGGER test_item_insert BEFORE INSERT ON tracking.items "
+            "FOR EACH ROW EXECUTE FUNCTION tracking.test_item_insert()"
+        )
+        gate.execute("SELECT pg_advisory_lock(42, 42)")
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(_add, as_user, user=USER_A)
+            second = pool.submit(_add, as_user, title=second_title, user=USER_B)
+            try:
+                deadline = time.monotonic() + 5
+                while True:
+                    [waiting] = gate.execute(
+                        "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+                    ).fetchone()
+                    if waiting == 2:
+                        break
+                    assert time.monotonic() < deadline, "both add requests should reach the database"
+                    time.sleep(0.01)
+            finally:
+                gate.execute("SELECT pg_advisory_unlock(42, 42)")
+            responses = [first.result(timeout=5), second.result(timeout=5)]
+
+    assert [r.status_code for r in responses] == [201, 201]
+    added = [r.json() for r in responses]
+    assert added[0]["itemId"] == added[1]["itemId"]
+    assert {r["meta"]["source"] for r in added} == {"new_item", "existing_item"}
+    assert [r["userId"] for r in added] == [USER_A, USER_B]
 
 
 def test_duplicate_add_is_409(as_user):

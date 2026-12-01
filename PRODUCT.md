@@ -18,7 +18,7 @@ the cell. Requests through the gateway prepend `/v1/tracking`.
 | Operation | Cell path | Behavior |
 | --- | --- | --- |
 | List | `GET /v1/users/{userId}/tracking` | Filters by category, status, favorites and search. Favorites take precedence over status. A page has at most 100 rows and includes `next_cursor`. The shared tracker count is aggregate |
-| Add | `POST /v1/users/{userId}/tracking` | Looks up an existing shared item by case-insensitive title and category. Returns `409` for an already-tracked item |
+| Add | `POST /v1/users/{userId}/tracking` | Serializes adds for the same case-insensitive title and category so simultaneous requests can reuse one shared item. Returns `409` when the requesting user already tracks it |
 | Update or remove | `PUT` or `DELETE /v1/users/{userId}/tracking/{itemId}` | Updates preserve omitted fields and clear nullable fields on explicit `null`. A missing tracking row for that user returns `404` |
 | Privacy export | `GET /v1/users/{userId}/export` | Returns the user's tracking rows, notes and activity as JSON |
 | Privacy erasure | `DELETE /v1/users/{userId}` | Removes the user's tracking rows, notes, activity and idempotency records in one transaction. Shared catalog items remain |
@@ -65,8 +65,9 @@ no activity for a PUT without changes, and rollback when the activity write fail
 owner confirmation of gateway `enforce` in the deployment. The API provides the privacy routes for
 AC-06. Web integration of those routes remains open.
 
-The existing AC-01 test checks sequential reuse of an item with a differently capitalized title.
-Concurrent first adds can race because the lookup is case-insensitive and the database's unique
-constraint uses the original title. Concurrent reuse needs a separate acceptance test.
+The AC-01 tests check sequential reuse and two simultaneous first adds by different users, with both
+matching and differently capitalized titles. The API serializes the item lookup and creation with a
+transaction-scoped PostgreSQL lock. Any reconciliation of pre-existing duplicate catalog rows needs
+its own migration and evidence.
 
 [Approved SPEC-003](https://github.com/bookchaowalit-website/productivity-tracking-web/blob/a9bd18651fedf223925ae24072a3dc93f5f40c7c/specs/003-tracking-cell/spec.md) · [Current flow and gaps](docs/diagrams/01-business-process.md) · [Operations](README.md) · [API tests](tests/test_tracking.py) · [Gateway tests](tests/test_gateway_assertion.py) · [Operations tests](tests/test_ops.py)

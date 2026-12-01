@@ -287,6 +287,12 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
             with tx() as conn:
                 if (hit := replayed(conn, user, idempotency_key)) is not None:
                     return hit
+                # Serialize first adds on the same category and DB-normalized title.
+                # The two-key lock namespace is separate from idempotency's single-key lock.
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('tracking.items:' || %s), hashtext(lower(%s)))",
+                    (category, body.title),
+                )
                 existing = conn.execute(
                     "SELECT * FROM tracking.items WHERE lower(title) = lower(%s) AND category = %s "
                     "ORDER BY created_at LIMIT 1",
