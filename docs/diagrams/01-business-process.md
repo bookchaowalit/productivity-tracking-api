@@ -2,7 +2,7 @@
 
 productivity-tracking-api คือ Tracking cell: API ที่เก็บข้อมูล tracking ของเว็บ productivity-tracking-web (รายการกลาง, รายการติดตามของแต่ละผู้ใช้, โน้ต, activity log) ผู้เรียกเดียวคือเว็บนั้น ผ่าน gateway ด้วย service client token และแถวข้อมูลรายบุคคล (user_tracking, notes, activity_log, idempotency) ถูกจำกัดเฉพาะผู้ใช้ใน path; รายการกลาง (items) ใช้ร่วมกัน และ `_count.userTrackings` นับผู้ติดตาม item เดียวกันจากทุกผู้ใช้
 
-Last reviewed: 2026-11-27 · commit `d642ae5`
+Last reviewed 2026-12-02
 
 ## As-Is (จากโค้ดวันนี้)
 
@@ -20,7 +20,7 @@ flowchart TD
   ROUTE -->|"GET tracking"| LIST["list with filters, limit up to 100, next_cursor"]
   ROUTE -->|"POST, PUT, DELETE tracking"| IDEM{"Idempotency-Key sent (the web sends none today) and (user, key) already stored?"}
   IDEM -->|yes| REPLAY["return the stored successful answer, write nothing (errors are never stored)"]
-  IDEM -->|"no, or no key sent (nothing stored)"| TX["one transaction: write + idempotency row only if key sent; activity_log: POST/DELETE always, PUT only when status becomes COMPLETED or a rating is set"]
+  IDEM -->|"no, or no key sent (nothing stored)"| TX["one transaction for the write, activity log and optional idempotency row. PUT records activity when a tracking value changes"]
   TX -->|"POST already tracked"| R409["409 already_tracked"]
   TX -->|"item not the user's"| R404["404 not_found"]
   ROUTE -->|"GET export, DELETE user"| PDPA["PDPA export or erasure (shared items stay); in the API only, the web does not call it yet"]
@@ -54,7 +54,7 @@ Sources: `bookchaowalit-website/productivity-tracking-web:specs/003-tracking-cel
 
 | ID | As-Is → To-Be | Status | Owner | Evidence |
 |---|---|---|---|---|
-| G1 | PUT เขียน activity log เฉพาะเมื่อเปลี่ยนเป็น COMPLETED หรือตั้ง rating; แก้เฉพาะ `progress` ไม่มีแถว log → ทุก update เขียน log หนึ่งแถว (AC-03) | todo | claude | `src/tracking_api/app.py` (`update_tracking`); SPEC-003 AC-03 |
+| G1 | AC-03 เขียน activity หนึ่งแถวต่อ PUT ที่เปลี่ยนค่าจริงใน transaction เดียวกัน รวมกรณีเปลี่ยนเฉพาะ `progress` | verified locally | owner | `tests/test_tracking.py`; SPEC-003 AC-03 |
 | G2 | `GATEWAY_ASSERTION_MODE` ค่าเริ่มต้น `off`, ค่าบน production ไม่เห็นจากโค้ด [ต้องยืนยัน] → `enforce` หลัง report หนึ่งสัปดาห์ (AC-04) | todo | owner | `README.md`; SPEC-003 AC-04 |
 
 ## Open questions

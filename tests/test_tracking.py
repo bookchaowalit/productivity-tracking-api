@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import psycopg
+import pytest
 from conftest import USER_A, USER_B
 
 from tracking_api.auth import READ_SCOPE
@@ -67,7 +68,7 @@ def test_update_semantics_and_activity(as_user, migrated):
     assert cleared["priority"] == 2
     rated = as_user("PUT", f"/v1/tracking/{item}", json={"rating": "TEN"})
     assert rated.json()["meta"]["completed_now"] is False
-    assert _activity(migrated, USER_A) == ["created_item", "completed", "rated"]
+    assert _activity(migrated, USER_A) == ["created_item", "completed", "updated", "rated"]
 
 
 def test_delete_writes_activity(as_user, migrated):
@@ -87,6 +88,55 @@ def test_ac03_idempotency_key_replay(as_user, migrated):
     assert first.status_code == again.status_code == 201
     assert again.json() == first.json()
     assert _activity(migrated, USER_A) == ["created_item"]
+
+
+def test_ac03_progress_update_writes_one_activity_on_replay(as_user, migrated):
+    item = _add(as_user, progress=3).json()["itemId"]
+    path = f"/v1/tracking/{item}"
+    headers = {"Idempotency-Key": "update-progress-0001"}
+
+    first = as_user("PUT", path, json={"progress": 4}, headers=headers)
+    assert first.status_code == 200
+    assert first.json()["progress"] == 4
+    assert first.json()["meta"]["fields_changed"] == ["progress"]
+    assert as_user("GET", "/v1/tracking").json()["items"][0]["userTrackings"][0]["progress"] == 4
+    assert _activity(migrated, USER_A) == ["created_item", "updated"]
+
+    replay = as_user("PUT", path, json={"progress": 4}, headers=headers)
+    assert replay.status_code == 200
+    assert replay.json() == first.json()
+    assert _activity(migrated, USER_A) == ["created_item", "updated"]
+
+
+@pytest.mark.parametrize("body", [{}, {"progress": 3}])
+def test_ac03_put_without_value_changes_writes_no_activity(as_user, migrated, body):
+    item = _add(as_user, progress=3).json()["itemId"]
+
+    response = as_user("PUT", f"/v1/tracking/{item}", json=body)
+    assert response.status_code == 200
+    assert response.json()["meta"]["fields_changed"] == []
+    assert _activity(migrated, USER_A) == ["created_item"]
+
+
+def test_ac03_activity_failure_rolls_back_update(as_user, migrated):
+    item = _add(as_user, progress=3).json()["itemId"]
+    path = f"/v1/tracking/{item}"
+    headers = {"Idempotency-Key": "update-progress-0001"}
+    with psycopg.connect(migrated) as conn:
+        conn.execute("ALTER TABLE tracking.activity_log ADD CONSTRAINT test_reject_updates CHECK (action <> 'updated')")
+
+    with pytest.raises(psycopg.errors.CheckViolation, match="test_reject_updates"):
+        as_user("PUT", path, json={"progress": 4}, headers=headers)
+
+    assert as_user("GET", "/v1/tracking").json()["items"][0]["userTrackings"][0]["progress"] == 3
+    assert _activity(migrated, USER_A) == ["created_item"]
+    with psycopg.connect(migrated) as conn:
+        conn.execute("ALTER TABLE tracking.activity_log DROP CONSTRAINT test_reject_updates")
+
+    retry = as_user("PUT", path, json={"progress": 4}, headers=headers)
+    assert retry.status_code == 200
+    assert retry.json()["meta"]["fields_changed"] == ["progress"]
+    assert _activity(migrated, USER_A) == ["created_item", "updated"]
 
 
 # AC-05: at most 100 rows per page, with a cursor.

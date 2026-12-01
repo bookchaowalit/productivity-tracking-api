@@ -394,6 +394,8 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
                 activity(conn, user, "completed", before["title"], before["category"], f"Rated {rating or 'unrated'}")
             elif rating and rating != before["rating"]:
                 activity(conn, user, "rated", before["title"], before["category"], f"Rated {rating}/10")
+            elif fields_changed:
+                activity(conn, user, "updated", before["title"], before["category"])
             result = {
                 **_camel(after),
                 "meta": {
