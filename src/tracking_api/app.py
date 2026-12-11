@@ -334,6 +334,12 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
             with tx() as conn:
                 if (hit := replayed(conn, caller, user, idempotency_key, "POST", fingerprint, record=True)) is not None:
                     return hit
+                # Serialize first adds on the same category and DB-normalized title.
+                # The two-key lock namespace is separate from idempotency's single-key lock.
+                conn.execute(
+                    "SELECT pg_advisory_xact_lock(hashtext('tracking.items:' || %s), hashtext(lower(%s)))",
+                    (category, body.title),
+                )
                 existing = conn.execute(
                     "SELECT * FROM tracking.items WHERE lower(title) = lower(%s) AND category = %s "
                     "ORDER BY created_at LIMIT 1",
@@ -442,6 +448,8 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
                 activity(conn, user, "completed", before["title"], before["category"], f"Rated {rating or 'unrated'}")
             elif rating and rating != before["rating"]:
                 activity(conn, user, "rated", before["title"], before["category"], f"Rated {rating}/10")
+            elif fields_changed:
+                activity(conn, user, "updated", before["title"], before["category"])
             result = {
                 **_camel(after),
                 "meta": {
