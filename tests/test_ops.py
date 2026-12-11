@@ -85,7 +85,7 @@ def test_migrate_is_idempotent_and_grants_runtime(db_url):
             "DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='tracking_api') "
             "THEN CREATE ROLE tracking_api LOGIN; END IF; END $$"
         )
-    assert migrate(db_url, migrations=MIGRATIONS) == ["0001_init"]
+    assert migrate(db_url, migrations=MIGRATIONS) == ["0001_init", "0002_idempotency_request_hash"]
     assert migrate(db_url, migrations=MIGRATIONS) == []
     with psycopg.connect(db_url) as conn:
         can = conn.execute(

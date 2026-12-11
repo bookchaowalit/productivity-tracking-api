@@ -9,6 +9,7 @@ activity-log row. Here the write and its activity row commit in one transaction,
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import re
@@ -112,6 +113,17 @@ def _parse_date(value: Any) -> datetime | None:
         raise HTTPException(400, {"error": "invalid_field", "message": "bad date"}) from exc
 
 
+def _fingerprint(method: str, path: str, body: Any) -> str:
+    """What a request asked for, so one Idempotency-Key cannot replay another request's answer."""
+    canonical = json.dumps({"method": method, "path": path, "body": body}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _summary(body: dict[str, Any]) -> dict[str, Any]:
+    """The answer for a caller that may write but not read: which row changed and its version, no data."""
+    return {"id": body.get("id"), "updatedAt": body.get("updatedAt")}
+
+
 def _cursor(value: str | None) -> int:
     if not value:
         return 0
@@ -176,26 +188,60 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
         except (psycopg.OperationalError, PoolTimeout) as exc:
             raise HTTPException(503, {"error": "unavailable"}) from exc
 
-    def replayed(conn: psycopg.Connection[Any], user: str, key: str | None) -> JSONResponse | None:
+    def answer(caller: Principal, status: int, body: dict[str, Any], *, record: bool) -> JSONResponse:
+        """Full row only for a caller that may also read; a write-only caller gets ``{id, updatedAt}``."""
+        if record and READ_SCOPE not in caller.scopes:
+            body = _summary(body)
+        return JSONResponse(body, status_code=status)
+
+    def replayed(
+        conn: psycopg.Connection[Any],
+        caller: Principal,
+        user: str,
+        key: str | None,
+        method: str,
+        fingerprint: str,
+        *,
+        record: bool,
+    ) -> JSONResponse | None:
         if key is None:
             return None
         if not KEY_RE.fullmatch(key):
             raise HTTPException(400, {"error": "invalid_idempotency_key"})
         conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (f"{user}:{key}",))
         row = conn.execute(
-            "SELECT status, response FROM tracking.idempotency WHERE user_id=%s AND key=%s", (user, key)
+            "SELECT method, request_hash, status, response FROM tracking.idempotency WHERE user_id=%s AND key=%s",
+            (user, key),
         ).fetchone()
-        return JSONResponse(row["response"], status_code=row["status"]) if row else None
+        if row is None:
+            return None
+        # A key replays only the request it was first used for (rows from before 0002 have no hash).
+        if row["method"] != method or (row["request_hash"] is not None and row["request_hash"] != fingerprint):
+            raise HTTPException(
+                422,
+                {"error": "idempotency_key_reused", "message": "this Idempotency-Key was used for another request"},
+            )
+        return answer(caller, row["status"], row["response"], record=record)
 
     def remember(
-        conn: psycopg.Connection[Any], user: str, key: str | None, method: str, status: int, body: dict[str, Any]
+        conn: psycopg.Connection[Any],
+        caller: Principal,
+        user: str,
+        key: str | None,
+        method: str,
+        fingerprint: str,
+        status: int,
+        body: dict[str, Any],
+        *,
+        record: bool,
     ) -> JSONResponse:
         if key is not None:
             conn.execute(
-                "INSERT INTO tracking.idempotency (user_id, key, method, status, response) VALUES (%s,%s,%s,%s,%s)",
-                (user, key, method, status, json.dumps(body)),
+                "INSERT INTO tracking.idempotency (user_id, key, method, request_hash, status, response) "
+                "VALUES (%s,%s,%s,%s,%s,%s)",
+                (user, key, method, fingerprint, status, json.dumps(body)),
             )
-        return JSONResponse(body, status_code=status)
+        return answer(caller, status, body, record=record)
 
     def activity(
         conn: psycopg.Connection[Any], user: str, action: str, title: str, category: str, details: str | None = None
@@ -278,14 +324,15 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
         authorization: str | None = Header(default=None),
         idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
-        principal(authorization, WRITE_SCOPE)
+        caller = principal(authorization, WRITE_SCOPE)
         user = _user(user_id)
+        fingerprint = _fingerprint("POST", f"/v1/users/{user}/tracking", body.model_dump(mode="json"))
         category = _check(body.category, CATEGORIES, "category")
         status = _check(body.status, STATUSES, "status") or "PLAN_TO_WATCH"
         rating = _check(body.rating, RATINGS, "rating")
         try:
             with tx() as conn:
-                if (hit := replayed(conn, user, idempotency_key)) is not None:
+                if (hit := replayed(conn, caller, user, idempotency_key, "POST", fingerprint, record=True)) is not None:
                     return hit
                 existing = conn.execute(
                     "SELECT * FROM tracking.items WHERE lower(title) = lower(%s) AND category = %s "
@@ -329,7 +376,7 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
                     "item": _camel(item),
                     "meta": {"source": source, "category": item["category"], "status": tracking["status"]},
                 }
-                return remember(conn, user, idempotency_key, "POST", 201, result)
+                return remember(conn, caller, user, idempotency_key, "POST", fingerprint, 201, result, record=True)
         except psycopg.errors.UniqueViolation as exc:
             raise HTTPException(
                 409, {"error": "already_tracked", "message": "This item is already on your list"}
@@ -343,7 +390,7 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
         authorization: str | None = Header(default=None),
         idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
-        principal(authorization, WRITE_SCOPE)
+        caller = principal(authorization, WRITE_SCOPE)
         user = _user(user_id)
         try:
             body = await request.json()
@@ -351,6 +398,7 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
             raise HTTPException(400, {"error": "invalid_json"}) from exc
         if not isinstance(body, dict):
             raise HTTPException(400, {"error": "invalid_json"})
+        fingerprint = _fingerprint("PUT", f"/v1/users/{user}/tracking/{item_id}", body)
         changes: dict[str, Any] = {}
         # Omitted fields stay as they are; an explicit null clears the nullable ones.
         if body.get("status"):
@@ -369,7 +417,7 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
         if body.get("isFavorite") is not None:
             changes["is_favorite"] = bool(body["isFavorite"])
         with tx() as conn:
-            if (hit := replayed(conn, user, idempotency_key)) is not None:
+            if (hit := replayed(conn, caller, user, idempotency_key, "PUT", fingerprint, record=True)) is not None:
                 return hit
             before = conn.execute(
                 "SELECT t.*, i.title, i.category FROM tracking.user_tracking t JOIN tracking.items i "
@@ -403,7 +451,7 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
                     "status": after["status"],
                 },
             }
-            return remember(conn, user, idempotency_key, "PUT", 200, result)
+            return remember(conn, caller, user, idempotency_key, "PUT", fingerprint, 200, result, record=True)
 
     @app.delete("/v1/users/{user_id}/tracking/{item_id}")
     def remove_tracking(
@@ -412,10 +460,11 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
         authorization: str | None = Header(default=None),
         idempotency_key: str | None = Header(default=None),
     ) -> JSONResponse:
-        principal(authorization, WRITE_SCOPE)
+        caller = principal(authorization, WRITE_SCOPE)
         user = _user(user_id)
+        fingerprint = _fingerprint("DELETE", f"/v1/users/{user}/tracking/{item_id}", None)
         with tx() as conn:
-            if (hit := replayed(conn, user, idempotency_key)) is not None:
+            if (hit := replayed(conn, caller, user, idempotency_key, "DELETE", fingerprint, record=False)) is not None:
                 return hit
             gone = conn.execute(
                 "DELETE FROM tracking.user_tracking t USING tracking.items i WHERE i.id = t.item_id "
@@ -426,7 +475,7 @@ def create_app(pool: ConnectionPool, verifier: TokenVerifier) -> FastAPI:
                 raise HTTPException(404, {"error": "not_found", "message": "Tracking item not found"})
             activity(conn, user, "removed_from_list", gone["title"], gone["category"])
             result = {"message": "Tracking item removed successfully", "meta": {"category": gone["category"]}}
-            return remember(conn, user, idempotency_key, "DELETE", 200, result)
+            return remember(conn, caller, user, idempotency_key, "DELETE", fingerprint, 200, result, record=False)
 
     @app.get("/v1/users/{user_id}/export")
     def export_user(user_id: str, authorization: str | None = Header(default=None)) -> dict[str, Any]:

@@ -5,7 +5,7 @@ from __future__ import annotations
 import psycopg
 from conftest import USER_A, USER_B
 
-from tracking_api.auth import READ_SCOPE
+from tracking_api.auth import READ_SCOPE, WRITE_SCOPE
 
 
 def _add(as_user, title="Frieren", category="ANIME", user=USER_A, **extra):
@@ -161,3 +161,38 @@ def test_a_dead_pooled_connection_is_replaced(as_user, migrated):
             "WHERE datname = current_database() AND pid <> pg_backend_pid()"
         )
     assert as_user("GET", "/v1/tracking").status_code == 200
+
+
+# A caller with only the write scope learns which row changed, never the row itself.
+def test_write_only_caller_gets_id_and_version_only(as_user):
+    created = _add(as_user).json()
+    item_id = created["itemId"]
+    put = as_user("PUT", f"/v1/tracking/{item_id}", scopes=WRITE_SCOPE, json={})
+    assert put.status_code == 200
+    assert put.json() == {"id": created["id"], "updatedAt": created["updatedAt"]}
+    post = as_user("POST", "/v1/tracking", scopes=WRITE_SCOPE, json={"title": "Dune", "category": "BOOK"})
+    assert post.status_code == 201
+    assert set(post.json()) == {"id", "updatedAt"}
+    # The write itself still happened: a reader sees it.
+    full = as_user("PUT", f"/v1/tracking/{item_id}", scopes=f"{READ_SCOPE} {WRITE_SCOPE}", json={"progress": 3})
+    assert full.json()["progress"] == 3
+    assert full.json()["status"] == "PLAN_TO_WATCH"
+
+
+# A replayed Idempotency-Key returns the stored answer only for the same request, and only as much
+# of it as the replaying caller may read.
+def test_idempotency_replay_is_bound_to_the_request_and_scope(as_user, migrated):
+    item_id = _add(as_user).json()["itemId"]
+    headers = {"Idempotency-Key": "put-progress-0001"}
+    first = as_user("PUT", f"/v1/tracking/{item_id}", json={"progress": 5}, headers=headers)
+    assert first.status_code == 200
+    assert first.json()["progress"] == 5
+    other_body = as_user("PUT", f"/v1/tracking/{item_id}", json={"progress": 6}, headers=headers)
+    assert other_body.status_code == 422
+    other_method = as_user("DELETE", f"/v1/tracking/{item_id}", headers=headers)
+    assert other_method.status_code == 422
+    write_only = as_user("PUT", f"/v1/tracking/{item_id}", scopes=WRITE_SCOPE, json={"progress": 5}, headers=headers)
+    assert write_only.status_code == 200
+    assert write_only.json() == {"id": first.json()["id"], "updatedAt": first.json()["updatedAt"]}
+    same = as_user("PUT", f"/v1/tracking/{item_id}", json={"progress": 5}, headers=headers)
+    assert same.json() == first.json()
